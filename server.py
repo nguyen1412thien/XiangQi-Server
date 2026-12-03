@@ -311,6 +311,9 @@ class XiangqiHandler(SimpleHTTPRequestHandler):
                         )
                     elif action == "resign":
                         res = pvp_rooms.resign_room(room_id, body.get("playerToken"))
+                    elif action == "draw":
+                        res = pvp_rooms.offer_room_draw(room_id, body.get("playerToken"),
+                                                       body.get("accept") is True, body.get("decline") is True)
                     elif action == "rematch":
                         res = pvp_rooms.rematch_room(room_id, body.get("playerToken"))
                     else:

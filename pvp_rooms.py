@@ -257,6 +257,7 @@ def serialize_room(room):
         "chat": room["chat"][-80:],
         "winner": room["winner"],
         "endReason": room["endReason"],
+        "drawOffer": room["drawOffer"],
         "version": room["version"],
     }
 
@@ -310,6 +311,7 @@ def create_room(host_side="r", game_time_sec=600, move_timeout_sec=60):
             "chat": [],
             "winner": None,
             "endReason": None,
+            "drawOffer": None,
             "version": 1,
         }
         ROOMS[rid] = room
@@ -416,6 +418,7 @@ def make_room_move(room_id, player_token, move, notation):
         if not is_legal_move(room["board"], side, fr, fc, tr, tc):
             return {"ok": False, "error": "Nước đi không hợp lệ."}
 
+        room["drawOffer"] = None
         captured = room["board"][tr][tc]
         room["board"] = apply_move(room["board"], fr, fc, tr, tc)
         opp = "b" if side == "r" else "r"
@@ -480,6 +483,35 @@ def resign_room(room_id, player_token):
         return {"ok": True, "room": serialize_room(room)}
 
 
+def offer_room_draw(room_id, player_token, accept=False, decline=False):
+    with ROOMS_LOCK:
+        room = ROOMS.get(room_id.upper())
+    if not room:
+        return {"ok": False, "error": "Không tìm thấy phòng."}
+    with room["lock"]:
+        side = _side_for_token(room, player_token)
+        if not side:
+            return {"ok": False, "error": "Không có quyền trong phòng này."}
+        _tick_clocks_locked(room)
+        if room["status"] != "playing":
+            return {"ok": False, "error": "Ván đấu đang không diễn ra."}
+        opponent = "b" if side == "r" else "r"
+        if accept or decline:
+            if room["drawOffer"] != opponent:
+                return {"ok": False, "error": "Lời mời hòa đã hết hiệu lực."}
+            room["drawOffer"] = None
+            if accept:
+                room["status"] = "finished"
+                room["winner"] = None
+                room["endReason"] = "draw"
+        elif room["drawOffer"] is None:
+            room["drawOffer"] = side
+        else:
+            return {"ok": False, "error": "Đã có lời mời hòa."}
+        _notify_locked(room)
+        return {"ok": True, "room": serialize_room(room)}
+
+
 def rematch_room(room_id, player_token):
     with ROOMS_LOCK:
         room = ROOMS.get(room_id.upper())
@@ -496,6 +528,7 @@ def rematch_room(room_id, player_token):
         room["turn"] = "r"
         room["winner"] = None
         room["endReason"] = None
+        room["drawOffer"] = None
         room["redTimeLeft"] = float(room["gameTimeSec"])
         room["blackTimeLeft"] = float(room["gameTimeSec"])
         room["moveTimeLeft"] = float(room["moveTimeoutSec"])
