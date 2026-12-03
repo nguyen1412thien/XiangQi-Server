@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: chinesechess
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: python --version
+    startCommand: python server.py
+    healthCheckPath: /
