@@ -3,6 +3,8 @@
 
 import json
 import os
+import socket
+import threading
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -16,8 +18,83 @@ DATA_DIR = os.path.join(ROOT_DIR, "data")
 JSON_PATH = os.path.join(DATA_DIR, "current-game.json")
 MD_PATH = os.path.join(DATA_DIR, "current-game.md")
 SAVES_DIR = os.path.join(DATA_DIR, "saved_games")
-PORT = int(os.environ.get("PORT", "8765"))
+PORT = int(os.environ.get("PORT", "8000"))
+DISCOVERY_PORT = int(os.environ.get("DISCOVERY_PORT", "8001"))
 os.makedirs(SAVES_DIR, exist_ok=True)
+
+
+def get_lan_ips() -> list[str]:
+    ips: list[str] = []
+
+    def add_ip(ip: str):
+        if ip and not ip.startswith("127.") and ip not in ips:
+            ips.append(ip)
+
+    # Primary outbound interface IP (no actual packet sent)
+    for target in (("10.255.255.255", 1), ("8.8.8.8", 80)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(target)
+                add_ip(s.getsockname()[0])
+                break
+        except OSError:
+            pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add_ip(info[4][0])
+    except OSError:
+        pass
+
+    return ips
+
+
+def get_room_stats() -> dict:
+    with pvp_rooms.ROOMS_LOCK:
+        total = len(pvp_rooms.ROOMS)
+        waiting = sum(1 for r in pvp_rooms.ROOMS.values() if r.get("status") == "waiting")
+        playing = sum(1 for r in pvp_rooms.ROOMS.values() if r.get("status") == "playing")
+    return {"total": total, "waiting": waiting, "playing": playing}
+
+
+def build_server_info() -> dict:
+    lan_ips = get_lan_ips()
+    urls = [f"http://{ip}:{PORT}" for ip in lan_ips]
+    return {
+        "ok": True,
+        "service": "XiangQi-Server",
+        "port": PORT,
+        "discoveryPort": DISCOVERY_PORT,
+        "lanIps": lan_ips,
+        "urls": urls,
+        "rooms": get_room_stats(),
+    }
+
+
+def start_lan_discovery(discovery_port: int):
+    def _loop():
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.bind(("0.0.0.0", discovery_port))
+        except OSError as exc:
+            print(f"[Discovery] Disabled (UDP port {discovery_port}: {exc})")
+            return
+
+        print(f"[Discovery] Listening on UDP :{discovery_port}")
+        while True:
+            try:
+                data, addr = sock.recvfrom(1024)
+                msg = data.decode("utf-8", errors="ignore").strip()
+                if msg.startswith("XIANGQI_DISCOVER") or '"discover"' in msg:
+                    payload = json.dumps(build_server_info(), ensure_ascii=False).encode("utf-8")
+                    sock.sendto(payload, addr)
+            except OSError:
+                continue
+
+    t = threading.Thread(target=_loop, name="lan-discovery", daemon=True)
+    t.start()
 
 
 def write_markdown_summary(data: dict) -> str:
@@ -67,11 +144,20 @@ class XiangqiHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=WEB_DIR, **kwargs)
 
     def end_headers(self):
+        # Cho phép Web (local hoặc host riêng) gọi API sang XiangQi-Server
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         # Tránh trình duyệt (nhất là Safari) cache file HTML/CSS/JS cũ khi cập nhật
         path = urlparse(self.path).path
         if path in ("/", "/index.html") or path.endswith((".html", ".css", ".js")):
             self.send_header("Cache-Control", "no-store, must-revalidate")
         super().end_headers()
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _send_json(self, code: int, obj: dict):
         payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -89,6 +175,20 @@ class XiangqiHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         parsed_path = urlparse(self.path).path
+
+        if parsed_path == "/health":
+            self._send_json(200, {"ok": True, "status": "healthy", "port": PORT, "rooms": get_room_stats()})
+            return
+
+        if parsed_path == "/api/server-info":
+            self._send_json(200, build_server_info())
+            return
+
+        if parsed_path == "/" and not os.path.isfile(os.path.join(WEB_DIR, "index.html")):
+            info = build_server_info()
+            info["endpoints"] = ["/health", "/api/server-info", "/api/rooms", "/api/state", "/api/saves"]
+            self._send_json(200, info)
+            return
 
         if parsed_path.startswith("/api/rooms/"):
             parts = [p for p in parsed_path.split("/") if p]
@@ -288,6 +388,9 @@ class XiangqiHandler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    start_lan_discovery(DISCOVERY_PORT)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), XiangqiHandler)
     print(f"Xiangqi server running at http://localhost:{PORT}")
+    for url in build_server_info()["urls"]:
+        print(f"LAN URL: {url}")
     server.serve_forever()
