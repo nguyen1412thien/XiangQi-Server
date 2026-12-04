@@ -196,6 +196,110 @@ def has_any_legal_move(board, side):
     return False
 
 
+def board_key(board, turn):
+    return turn + "|" + "/".join("".join(piece or "." for piece in row) for row in board)
+
+
+def get_legal_moves(board, side):
+    moves = []
+    for r in range(ROWS):
+        for c in range(COLS):
+            piece = board[r][c]
+            if not piece or piece[0] != side:
+                continue
+            for tr, tc in get_pseudo_moves(board, r, c):
+                if not is_in_check(apply_move(board, r, c, tr, tc), side):
+                    moves.append((r, c, tr, tc))
+    return moves
+
+
+def to_notation(board, from_r, from_c, to_r, to_c):
+    piece = board[from_r][from_c]
+    side, piece_type = piece[0], piece[1]
+    number = lambda column: COLS - column if side == "r" else column + 1
+    prefix = piece_type + str(number(from_c))
+
+    if piece_type != "K":
+        same_rows = [r for r in range(ROWS) if board[r][from_c] == piece]
+        if len(same_rows) > 1:
+            same_rows.sort(reverse=(side == "b"))
+            index = same_rows.index(from_r)
+            marker = "+" if index == 0 else "-" if index == len(same_rows) - 1 else "="
+            prefix = marker + piece_type
+
+    if from_r == to_r:
+        return f"{prefix}={number(to_c)}"
+
+    advancing = to_r < from_r if side == "r" else to_r > from_r
+    direction = "+" if advancing else "-"
+    target = abs(to_r - from_r) if piece_type in ("R", "C", "K", "P") else number(to_c)
+    return f"{prefix}{direction}{target}"
+
+
+def repetition_outcome(room):
+    moves = room["moves"]
+    if len(moves) < 4:
+        return None
+    position_keys = room.get("positionKeys", [])
+    if not position_keys or position_keys.count(position_keys[-1]) < 3:
+        return None
+
+    board = create_initial_board()
+    boards = [board]
+    identities = [[f"{r},{c}" if board[r][c] else None for c in range(COLS)] for r in range(ROWS)]
+    identity_boards = [identities]
+    reconstructed_keys = [board_key(board, "r")]
+
+    for item in moves:
+        move = item["move"]
+        board = apply_move(board, move["fromR"], move["fromC"], move["toR"], move["toC"])
+        boards.append(board)
+        next_ids = [row[:] for row in identities]
+        next_ids[move["toR"]][move["toC"]] = next_ids[move["fromR"]][move["fromC"]]
+        next_ids[move["fromR"]][move["fromC"]] = None
+        identities = next_ids
+        identity_boards.append(identities)
+        reconstructed_keys.append(board_key(board, "b" if item["side"] == "r" else "r"))
+
+    current_key = reconstructed_keys[-1]
+    occurrences = [index for index, key in enumerate(reconstructed_keys) if key == current_key]
+    if len(occurrences) < 3:
+        return None
+
+    cycle_start, cycle_end = occurrences[-3], occurrences[-1]
+    offenders = []
+    for side in ("r", "b"):
+        side_moves = []
+        for index in range(cycle_start, cycle_end):
+            item = moves[index]
+            if item["side"] != side:
+                continue
+            next_board = boards[index + 1]
+            next_ids = identity_boards[index + 1]
+            targets = {
+                next_ids[to_r][to_c]
+                for _, _, to_r, to_c in get_legal_moves(next_board, side)
+                if next_board[to_r][to_c] and next_board[to_r][to_c][0] != side
+                and next_ids[to_r][to_c] is not None
+            }
+            side_moves.append((item.get("inCheck", False), targets))
+
+        if not side_moves:
+            continue
+        if all(is_check for is_check, _ in side_moves):
+            offenders.append(side)
+            continue
+        common_targets = set(side_moves[0][1])
+        for _, targets in side_moves[1:]:
+            common_targets.intersection_update(targets)
+        if common_targets:
+            offenders.append(side)
+
+    if len(offenders) == 1:
+        return ("b" if offenders[0] == "r" else "r", "perpetual-check-or-chase")
+    return (None, "repetition-draw")
+
+
 def _gen_room_id():
     alphabet = string.ascii_uppercase + string.digits
     while True:
@@ -261,6 +365,7 @@ def serialize_room(room):
         "chat": room["chat"][-80:],
         "winner": room["winner"],
         "endReason": room["endReason"],
+        "repetitionReason": room.get("repetitionReason"),
         "drawOffer": room["drawOffer"],
         "gameId": room["gameId"],
         "rematchOffer": room["rematchOffer"],
@@ -314,10 +419,12 @@ def create_room(host_side="r", game_time_sec=600, move_timeout_sec=60):
             "lastTick": time.time(),
             "turn": "r",
             "board": create_initial_board(),
+            "positionKeys": [board_key(create_initial_board(), "r")],
             "moves": [],
             "chat": [],
             "winner": None,
             "endReason": None,
+            "repetitionReason": None,
             "drawOffer": None,
             "gameId": 1,
             "rematchOffer": None,
@@ -447,8 +554,10 @@ def make_room_move(room_id, player_token, move, notation, game_id=None):
             return {"ok": False, "error": "Nước đi không hợp lệ."}
 
         room["drawOffer"] = None
-        captured = room["board"][tr][tc]
-        room["board"] = apply_move(room["board"], fr, fc, tr, tc)
+        board_before = room["board"]
+        captured = board_before[tr][tc]
+        notation = to_notation(board_before, fr, fc, tr, tc)
+        room["board"] = apply_move(board_before, fr, fc, tr, tc)
         opp = "b" if side == "r" else "r"
         in_check = is_in_check(room["board"], opp)
         room["moves"].append({
@@ -459,14 +568,22 @@ def make_room_move(room_id, player_token, move, notation, game_id=None):
             "inCheck": in_check,
         })
 
+        room["turn"] = opp
+        room.setdefault("positionKeys", []).append(board_key(room["board"], opp))
         if not has_any_legal_move(room["board"], opp):
             room["status"] = "finished"
             room["winner"] = side
-            room["endReason"] = "checkmate"
+            room["endReason"] = "checkmate" if in_check else "stalemate"
         else:
-            room["turn"] = opp
-            room["moveTimeLeft"] = float(room["moveTimeoutSec"])
-            room["lastTick"] = time.time()
+            repetition = repetition_outcome(room)
+            if repetition:
+                room["status"] = "finished"
+                room["winner"], repetition_reason = repetition
+                room["endReason"] = "draw_repetition" if room["winner"] is None else "perpetual"
+                room["repetitionReason"] = repetition_reason
+            else:
+                room["moveTimeLeft"] = float(room["moveTimeoutSec"])
+                room["lastTick"] = time.time()
 
         _notify_locked(room)
         return {"ok": True, "room": serialize_room(room)}
@@ -589,10 +706,12 @@ def _start_rematch_locked(room, swap_sides):
     room["gameId"] += 1
     room["rematchRequests"].clear()
     room["board"] = create_initial_board()
+    room["positionKeys"] = [board_key(room["board"], "r")]
     room["moves"] = []
     room["turn"] = "r"
     room["winner"] = None
     room["endReason"] = None
+    room["repetitionReason"] = None
     room["drawOffer"] = None
     room["redTimeLeft"] = float(room["gameTimeSec"])
     room["blackTimeLeft"] = float(room["gameTimeSec"])

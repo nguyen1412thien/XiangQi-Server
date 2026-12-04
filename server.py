@@ -102,7 +102,26 @@ def write_markdown_summary(data: dict) -> str:
     level_map = {1: "Dễ", 2: "Trung bình", 3: "Khó"}
     ai_label = level_map.get(data.get("aiLevel"), str(data.get("aiLevel")))
     turn_label = "Đỏ" if data.get("turn") == "r" else "Đen"
-    status = "Đã kết thúc" if data.get("gameOver") else f"Đang đánh (lượt {turn_label})"
+    if data.get("gameOver"):
+        reason = {
+            "checkmate": "chiếu bí",
+            "stalemate": "hết nước đi hợp lệ",
+            "perpetual-check-or-chase": "lặp chiếu/đuổi liên tục",
+            "perpetual": "lặp chiếu/đuổi liên tục",
+            "repetition-draw": "hòa do lặp thế cờ",
+            "draw_repetition": "hòa do lặp thế cờ",
+            "resign": "đầu hàng",
+        }.get(data.get("endReason"), "kết thúc")
+        winner = data.get("winner")
+        if winner == "r" or winner == "b":
+            winner_label = "Đỏ" if winner == "r" else "Đen"
+            status = f"{winner_label} thắng ({reason})"
+        elif "winner" in data:
+            status = f"Hòa ({reason})"
+        else:
+            status = "Đã kết thúc"
+    else:
+        status = f"Đang đánh (lượt {turn_label})"
 
     lines = [
         "# Ván Cờ Tướng Hiện Tại",
@@ -125,8 +144,8 @@ def write_markdown_summary(data: dict) -> str:
             num = i // 2 + 1
             r_m = moves[i]
             b_m = moves[i + 1] if i + 1 < len(moves) else None
-            r_str = f"{r_m['notation']}{'+' if r_m.get('inCheck') else ''}"
-            b_str = f"{b_m['notation']}{'+' if b_m.get('inCheck') else ''}" if b_m else ""
+            r_str = r_m["notation"]
+            b_str = b_m["notation"] if b_m else ""
             lines.append(f"{num}. **{r_str}** {b_str}".rstrip())
 
     chat = data.get("chatHistory", [])
