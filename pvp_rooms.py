@@ -9,6 +9,7 @@ import time
 
 ROWS = 10
 COLS = 9
+REMATCH_TTL_MS = 30_000
 
 ROOMS = {}
 ROOMS_LOCK = threading.Lock()
@@ -219,6 +220,7 @@ def _tick_clocks_locked(room):
                 room["status"] = "finished"
                 room["winner"] = "b"
                 room["endReason"] = "timeout_game"
+                _notify_locked(room)
                 return
         else:
             room["blackTimeLeft"] = max(0.0, room["blackTimeLeft"] - elapsed)
@@ -226,6 +228,7 @@ def _tick_clocks_locked(room):
                 room["status"] = "finished"
                 room["winner"] = "r"
                 room["endReason"] = "timeout_game"
+                _notify_locked(room)
                 return
 
     if room["moveTimeoutSec"] > 0:
@@ -234,6 +237,7 @@ def _tick_clocks_locked(room):
             room["status"] = "finished"
             room["winner"] = "b" if turn == "r" else "r"
             room["endReason"] = "timeout_move"
+            _notify_locked(room)
 
 
 def serialize_room(room):
@@ -252,12 +256,15 @@ def serialize_room(room):
         "blackTimeLeft": round(room["blackTimeLeft"], 1),
         "moveTimeLeft": round(room["moveTimeLeft"], 1),
         "turn": room["turn"],
-        "board": room["board"],
-        "moves": room["moves"],
+        "board": clone_board(room["board"]),
+        "moves": room["moves"][:],
         "chat": room["chat"][-80:],
         "winner": room["winner"],
         "endReason": room["endReason"],
         "drawOffer": room["drawOffer"],
+        "gameId": room["gameId"],
+        "rematchOffer": room["rematchOffer"],
+        "rematchResult": room["rematchResult"],
         "version": room["version"],
     }
 
@@ -312,6 +319,11 @@ def create_room(host_side="r", game_time_sec=600, move_timeout_sec=60):
             "winner": None,
             "endReason": None,
             "drawOffer": None,
+            "gameId": 1,
+            "rematchOffer": None,
+            "rematchResult": None,
+            "rematchTimer": None,
+            "rematchRequests": set(),
             "version": 1,
         }
         ROOMS[rid] = room
@@ -332,6 +344,7 @@ def join_room(room_id, player_token=None):
         return {"ok": False, "error": "Không tìm thấy phòng."}
 
     with room["lock"]:
+        _expire_rematch_locked(room)
         _tick_clocks_locked(room)
         if player_token and player_token == room["hostToken"]:
             return {
@@ -355,6 +368,10 @@ def join_room(room_id, player_token=None):
             return {"ok": False, "error": "Phòng đã đủ 2 người chơi."}
 
         guest_token = secrets.token_hex(16)
+        if room["rematchOffer"]:
+            _finish_rematch_locked(room, "cancelled")
+        room["rematchResult"] = None
+        room["rematchRequests"].clear()
         room["guestToken"] = guest_token
         if room["status"] == "waiting":
             room["status"] = "playing"
@@ -382,30 +399,41 @@ def get_room_state(room_id):
     if not room:
         return None
     with room["lock"]:
-        prev_status = room["status"]
+        _expire_rematch_locked(room)
         _tick_clocks_locked(room)
-        if prev_status == "playing" and room["status"] == "finished":
-            _notify_locked(room)
         return serialize_room(room)
 
 
-def _side_for_token(room, token):
-    if not token:
-        return None
-    if token == room["hostToken"]:
-        return room["hostSide"]
-    if token == room["guestToken"]:
-        return room["guestSide"]
+def _seat_for_token(room, token):
+    if token and token == room["hostToken"]:
+        return "host"
+    if token and token == room["guestToken"]:
+        return "guest"
     return None
 
 
-def make_room_move(room_id, player_token, move, notation):
+def _side_for_token(room, token):
+    seat = _seat_for_token(room, token)
+    return room[seat + "Side"] if seat else None
+
+
+def _matches_game(room, game_id):
+    # Legacy gameplay requests can only belong to the original game.
+    if game_id is None:
+        return room["gameId"] == 1
+    return type(game_id) is int and game_id == room["gameId"]
+
+
+def make_room_move(room_id, player_token, move, notation, game_id=None):
     with ROOMS_LOCK:
         room = ROOMS.get(room_id.upper())
     if not room:
         return {"ok": False, "error": "Không tìm thấy phòng."}
 
     with room["lock"]:
+        _expire_rematch_locked(room)
+        if not _matches_game(room, game_id):
+            return {"ok": False, "error": "Lệnh thuộc ván cờ khác."}
         _tick_clocks_locked(room)
         if room["status"] != "playing":
             return {"ok": False, "error": "Ván đấu chưa bắt đầu hoặc đã kết thúc."}
@@ -454,12 +482,14 @@ def add_room_chat(room_id, player_token, text):
         return {"ok": False, "error": "Tin nhắn trống."}
 
     with room["lock"]:
-        side = _side_for_token(room, player_token)
-        if not side:
+        _expire_rematch_locked(room)
+        seat = _seat_for_token(room, player_token)
+        if not seat:
             return {"ok": False, "error": "Không có quyền gửi tin nhắn trong phòng này."}
         room["chat"].append({
             "id": secrets.token_hex(6),
-            "side": side,
+            "side": room[seat + "Side"],
+            "fromSeat": seat,
             "text": clean[:400],
             "ts": time.strftime("%H:%M"),
         })
@@ -467,12 +497,16 @@ def add_room_chat(room_id, player_token, text):
         return {"ok": True, "room": serialize_room(room)}
 
 
-def resign_room(room_id, player_token):
+def resign_room(room_id, player_token, game_id=None):
     with ROOMS_LOCK:
         room = ROOMS.get(room_id.upper())
     if not room:
         return {"ok": False, "error": "Không tìm thấy phòng."}
     with room["lock"]:
+        _expire_rematch_locked(room)
+        if not _matches_game(room, game_id):
+            return {"ok": False, "error": "Lệnh thuộc ván cờ khác."}
+        _tick_clocks_locked(room)
         side = _side_for_token(room, player_token)
         if not side or room["status"] != "playing":
             return {"ok": False, "error": "Không thể đầu hàng lúc này."}
@@ -483,12 +517,15 @@ def resign_room(room_id, player_token):
         return {"ok": True, "room": serialize_room(room)}
 
 
-def offer_room_draw(room_id, player_token, accept=False, decline=False):
+def offer_room_draw(room_id, player_token, accept=False, decline=False, game_id=None):
     with ROOMS_LOCK:
         room = ROOMS.get(room_id.upper())
     if not room:
         return {"ok": False, "error": "Không tìm thấy phòng."}
     with room["lock"]:
+        _expire_rematch_locked(room)
+        if not _matches_game(room, game_id):
+            return {"ok": False, "error": "Lệnh thuộc ván cờ khác."}
         side = _side_for_token(room, player_token)
         if not side:
             return {"ok": False, "error": "Không có quyền trong phòng này."}
@@ -512,34 +549,106 @@ def offer_room_draw(room_id, player_token, accept=False, decline=False):
         return {"ok": True, "room": serialize_room(room)}
 
 
-def rematch_room(room_id, player_token):
-    with ROOMS_LOCK:
-        room = ROOMS.get(room_id.upper())
+def _now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def _finish_rematch_locked(room, status):
+    room["rematchResult"] = {**room["rematchOffer"], "status": status}
+    room["rematchOffer"] = None
+    room["rematchTimer"].cancel()
+    room["rematchTimer"] = None
+
+
+def _expire_rematch_locked(room):
+    offer = room["rematchOffer"]
+    if offer and _now_ms() >= offer["expiresAtMs"]:
+        _finish_rematch_locked(room, "expired")
+        _notify_locked(room)
+
+
+def _schedule_rematch_expiry_locked(room, offer):
+    def expire():
+        with room["lock"]:
+            if room["rematchOffer"] is not offer:
+                return
+            _expire_rematch_locked(room)
+            if room["rematchOffer"] is offer:
+                _schedule_rematch_expiry_locked(room, offer)
+
+    delay = max(0, offer["expiresAtMs"] - _now_ms()) / 1000
+    timer = threading.Timer(delay, expire)
+    timer.daemon = True
+    room["rematchTimer"] = timer
+    timer.start()
+
+
+def _start_rematch_locked(room, swap_sides):
+    if swap_sides:
+        room["hostSide"], room["guestSide"] = room["guestSide"], room["hostSide"]
+    room["gameId"] += 1
+    room["rematchRequests"].clear()
+    room["board"] = create_initial_board()
+    room["moves"] = []
+    room["turn"] = "r"
+    room["winner"] = None
+    room["endReason"] = None
+    room["drawOffer"] = None
+    room["redTimeLeft"] = float(room["gameTimeSec"])
+    room["blackTimeLeft"] = float(room["gameTimeSec"])
+    room["moveTimeLeft"] = float(room["moveTimeoutSec"])
+    room["lastTick"] = time.time()
+    room["status"] = "playing"
+
+
+def rematch_room(room_id, player_token, action=None, swap_sides=None, game_id=None,
+                 offer_id=None, request_id=None):
+    room = get_room_object(room_id)
     if not room:
         return {"ok": False, "error": "Không tìm thấy phòng."}
     with room["lock"]:
-        side = _side_for_token(room, player_token)
-        if not side:
+        if action not in ("offer", "accept", "decline", "cancel"):
+            return {"ok": False, "error": "Thao tác đánh lại không hợp lệ."}
+        _expire_rematch_locked(room)
+        seat = _seat_for_token(room, player_token)
+        if not seat:
             return {"ok": False, "error": "Không có quyền trong phòng này."}
-        # Đổi bên khi chơi lại ván mới
-        room["hostSide"], room["guestSide"] = room["guestSide"], room["hostSide"]
-        room["board"] = create_initial_board()
-        room["moves"] = []
-        room["turn"] = "r"
-        room["winner"] = None
-        room["endReason"] = None
-        room["drawOffer"] = None
-        room["redTimeLeft"] = float(room["gameTimeSec"])
-        room["blackTimeLeft"] = float(room["gameTimeSec"])
-        room["moveTimeLeft"] = float(room["moveTimeoutSec"])
-        room["lastTick"] = time.time()
-        room["status"] = "playing" if room["guestToken"] else "waiting"
-        room["chat"].append({
-            "id": secrets.token_hex(6),
-            "side": "sys",
-            "text": "Ván mới bắt đầu! Hai bên đã đổi phe.",
-            "ts": time.strftime("%H:%M"),
-        })
+
+        offer = room["rematchOffer"]
+        if action == "offer":
+            if type(game_id) is not int or type(swap_sides) is not bool:
+                return {"ok": False, "error": "Cần gameId và swapSides hợp lệ."}
+            if request_id is not None and (not isinstance(request_id, str) or not 1 <= len(request_id) <= 128):
+                return {"ok": False, "error": "requestId không hợp lệ."}
+            if game_id != room["gameId"] or room["status"] != "finished" or not room["guestToken"]:
+                return {"ok": False, "error": "Chỉ có thể mời đánh lại sau khi ván kết thúc và phòng đủ hai người."}
+            request_key = (seat, request_id)
+            if request_id is not None and request_key in room["rematchRequests"]:
+                return {"ok": True, "room": serialize_room(room)}
+            if offer:
+                return {"ok": False, "error": "Đã có lời mời đánh lại đang chờ."}
+            offer = {
+                "id": secrets.token_hex(16),
+                "gameId": game_id,
+                "fromSeat": seat,
+                "swapSides": swap_sides,
+                "expiresAtMs": _now_ms() + REMATCH_TTL_MS,
+            }
+            room["rematchOffer"] = offer
+            room["rematchResult"] = None
+            if request_id is not None:
+                room["rematchRequests"].add(request_key)
+            _schedule_rematch_expiry_locked(room, offer)
+        else:
+            if not offer or offer["id"] != offer_id:
+                return {"ok": False, "error": "Lời mời đánh lại đã hết hiệu lực."}
+            if (seat == offer["fromSeat"]) != (action == "cancel"):
+                return {"ok": False, "error": "Bạn không có quyền thực hiện thao tác này."}
+            outcome = {"accept": "accepted", "decline": "declined", "cancel": "cancelled"}[action]
+            _finish_rematch_locked(room, outcome)
+            if action == "accept":
+                _start_rematch_locked(room, offer["swapSides"])
+
         _notify_locked(room)
         return {"ok": True, "room": serialize_room(room)}
 

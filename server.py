@@ -302,6 +302,7 @@ class XiangqiHandler(SimpleHTTPRequestHandler):
                             body.get("playerToken"),
                             body.get("move", {}),
                             body.get("notation", ""),
+                            body.get("gameId"),
                         )
                     elif action == "chat":
                         res = pvp_rooms.add_room_chat(
@@ -310,12 +311,17 @@ class XiangqiHandler(SimpleHTTPRequestHandler):
                             body.get("text", ""),
                         )
                     elif action == "resign":
-                        res = pvp_rooms.resign_room(room_id, body.get("playerToken"))
+                        res = pvp_rooms.resign_room(room_id, body.get("playerToken"), body.get("gameId"))
                     elif action == "draw":
                         res = pvp_rooms.offer_room_draw(room_id, body.get("playerToken"),
-                                                       body.get("accept") is True, body.get("decline") is True)
+                                                       body.get("accept") is True, body.get("decline") is True,
+                                                       body.get("gameId"))
                     elif action == "rematch":
-                        res = pvp_rooms.rematch_room(room_id, body.get("playerToken"))
+                        res = pvp_rooms.rematch_room(
+                            room_id, body.get("playerToken"), body.get("action"),
+                            swap_sides=body.get("swapSides"), game_id=body.get("gameId"),
+                            offer_id=body.get("offerId"), request_id=body.get("requestId"),
+                        )
                     else:
                         self._send_json(404, {"ok": False, "error": "Unknown room action"})
                         return
