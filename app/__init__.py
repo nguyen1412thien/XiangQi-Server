@@ -1,0 +1,1 @@
+"""XiangQi-Server application package."""
