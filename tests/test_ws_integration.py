@@ -26,6 +26,7 @@ class WebSocketIntegrationTests(unittest.IsolatedAsyncioTestCase):
             max_connections_per_room=5,
             max_ws_msg_bytes=4096,
             max_http_body_bytes=4096,
+            start_countdown_ms=0,
             rematch_ttl_ms=150,
             room_waiting_ttl_sec=0.15,
             room_finished_ttl_sec=0.15,
@@ -338,6 +339,126 @@ class WebSocketIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snap_play["blackName"], "GuestB")
         finally:
             await ws_host.close()
+
+    async def test_pvp_start_countdown_blocks_moves_until_playing(self):
+        countdown_settings = Settings(
+            port=0,
+            enable_discovery=False,
+            data_dir=self.tmp.name,
+            json_path=os.path.join(self.tmp.name, "current-game-cd.json"),
+            md_path=os.path.join(self.tmp.name, "current-game-cd.md"),
+            saves_dir=os.path.join(self.tmp.name, "saved_games"),
+            max_rooms=50,
+            max_connections_per_room=5,
+            max_ws_msg_bytes=4096,
+            max_http_body_bytes=4096,
+            start_countdown_ms=250,
+            rematch_ttl_ms=150,
+            room_waiting_ttl_sec=0.5,
+            room_finished_ttl_sec=0.5,
+            reaper_interval_sec=0.05,
+            log_level="WARNING",
+        )
+        cd_app = create_app(countdown_settings)
+        cd_server = TestServer(cd_app)
+        cd_client = TestClient(cd_server)
+        await cd_client.start_server()
+        ws_host = await cd_client.ws_connect("/ws")
+        ws_guest = await cd_client.ws_connect("/ws")
+        try:
+            await ws_host.send_json({"type": "room.create", "requestId": "c1", "hostSide": "r", "gameTimeSec": 60, "moveTimeoutSec": 30})
+            ack = await self._recv_until(ws_host, "ack")
+            room_id = ack["roomId"]
+            snap = await self._recv_until(ws_host, "room.snapshot")
+            self.assertEqual(snap["status"], "waiting")
+
+            await ws_guest.send_json({"type": "room.join", "requestId": "j1", "roomId": room_id})
+            await self._recv_until(ws_guest, "ack")
+            guest_cd = await self._recv_until(ws_guest, "room.snapshot")
+            host_cd = await self._recv_until(ws_host, "room.snapshot")
+            self.assertEqual(guest_cd["status"], "countdown")
+            self.assertEqual(host_cd["status"], "countdown")
+            self.assertGreater(guest_cd["countdownRemainingMs"], 0)
+            self.assertIsNotNone(guest_cd["countdownEndsAtMs"])
+            self.assertGreater(host_cd["countdownRemainingMs"], 0)
+            self.assertIsNotNone(host_cd["countdownEndsAtMs"])
+
+            await ws_host.send_json({
+                "type": "game.move",
+                "requestId": "m-early",
+                "roomId": room_id,
+                "gameId": 1,
+                "move": {"fromR": 7, "fromC": 7, "toR": 7, "toC": 4},
+            })
+            err = await self._recv_until(ws_host, "error")
+            self.assertEqual(err["code"], "GAME_NOT_PLAYING")
+
+            host_play = await self._recv_until(ws_host, "room.snapshot", timeout=2.0)
+            guest_play = await self._recv_until(ws_guest, "room.snapshot", timeout=2.0)
+            self.assertEqual(host_play["status"], "playing")
+            self.assertIsNone(host_play["countdownEndsAtMs"])
+            self.assertEqual(host_play["countdownRemainingMs"], 0)
+            self.assertEqual(guest_play["status"], "playing")
+            self.assertIsNone(guest_play["countdownEndsAtMs"])
+            self.assertEqual(guest_play["countdownRemainingMs"], 0)
+
+            await ws_host.send_json({
+                "type": "game.move",
+                "requestId": "m-ok",
+                "roomId": room_id,
+                "gameId": 1,
+                "move": {"fromR": 7, "fromC": 7, "toR": 7, "toC": 4},
+            })
+            moved = await self._recv_until(ws_guest, "game.moved")
+            self.assertEqual(moved["notation"], "C2=5")
+
+            # Rematch also triggers countdown when start_countdown_ms > 0
+            await ws_host.send_json({"type": "game.resign", "requestId": "res-cd", "roomId": room_id, "gameId": 1})
+            await self._recv_until(ws_host, "game.ended")
+            await self._recv_until(ws_guest, "game.ended")
+
+            await ws_host.send_json({
+                "type": "game.rematch",
+                "requestId": "rem-cd-1",
+                "roomId": room_id,
+                "action": "offer",
+                "swapSides": False,
+                "gameId": 1,
+            })
+            await self._recv_until(ws_host, "game.rematch_updated")
+            offer_ev = await self._recv_until(ws_guest, "game.rematch_updated")
+            offer_id = offer_ev["rematchOffer"]["id"]
+
+            await ws_guest.send_json({
+                "type": "game.rematch",
+                "requestId": "rem-cd-2",
+                "roomId": room_id,
+                "action": "accept",
+                "offerId": offer_id,
+            })
+            rem_host = await self._recv_until(ws_host, "game.rematch_updated")
+            rem_guest = await self._recv_until(ws_guest, "game.rematch_updated")
+            self.assertEqual(rem_host["newGame"]["status"], "countdown")
+            self.assertGreater(rem_host["newGame"]["countdownRemainingMs"], 0)
+            self.assertEqual(rem_guest["newGame"]["status"], "countdown")
+
+            await ws_host.send_json({
+                "type": "game.move",
+                "requestId": "m-rem-early",
+                "roomId": room_id,
+                "gameId": 2,
+                "move": {"fromR": 7, "fromC": 7, "toR": 7, "toC": 4},
+            })
+            err2 = await self._recv_until(ws_host, "error")
+            self.assertEqual(err2["code"], "GAME_NOT_PLAYING")
+
+            host_play2 = await self._recv_until(ws_host, "room.snapshot", timeout=2.0)
+            self.assertEqual(host_play2["status"], "playing")
+            self.assertEqual(host_play2["gameId"], 2)
+        finally:
+            await ws_host.close()
+            await ws_guest.close()
+            await cd_client.close()
 
 
 if __name__ == "__main__":

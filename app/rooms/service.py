@@ -73,6 +73,22 @@ class RoomService:
         delay = max(0, offer["expiresAtMs"] - now_ms()) / 1000.0
         self.scheduler.schedule_rematch_expire(room.room_id, delay)
 
+    def _schedule_countdown(self, room: Room) -> None:
+        if self.scheduler is None or room.countdown_ends_at_ms is None:
+            return
+        delay = max(0, room.countdown_ends_at_ms - now_ms()) / 1000.0
+        self.scheduler.schedule_countdown_complete(room.room_id, delay)
+
+    def _complete_countdown_locked(self, room: Room) -> Optional[Dict[str, Any]]:
+        if room.status == "countdown" and room.countdown_ends_at_ms is not None and now_ms() >= room.countdown_ends_at_ms:
+            room.status = "playing"
+            room.countdown_ends_at_ms = None
+            room.last_tick = time.time()
+            room.version += 1
+            self._schedule_clock(room)
+            return {"type": "room.snapshot", **room.serialize()}
+        return None
+
     def _build_ended_event(self, room: Room) -> Dict[str, Any]:
         return {
             "type": "game.ended",
@@ -228,6 +244,7 @@ class RoomService:
             return None
         with room.lock:
             self._expire_rematch_locked(room)
+            self._complete_countdown_locked(room)
             self._tick_clocks_locked(room)
             return room.serialize_summary() if summary_only else room.serialize()
 
@@ -249,6 +266,9 @@ class RoomService:
             rematch_ev = self._expire_rematch_locked(room)
             if rematch_ev:
                 events.append(rematch_ev)
+            countdown_ev = self._complete_countdown_locked(room)
+            if countdown_ev:
+                events.append(countdown_ev)
             timeout_ev = self._tick_clocks_locked(room)
             if timeout_ev:
                 events.append(timeout_ev)
@@ -310,22 +330,40 @@ class RoomService:
             room.rematch_requests.clear()
             room.guest_token = guest_token
             room.guest_name = clean_name
-            started = False
+            started_playing = False
+            started_countdown = False
             if room.status == "waiting":
-                room.status = "playing"
-                room.last_tick = time.time()
-                started = True
-                sys_msg = {
-                    "id": secrets.token_hex(6),
-                    "side": "sys",
-                    "text": "Đối phương đã vào phòng. Trận đấu bắt đầu!",
-                    "ts": time.strftime("%H:%M"),
-                }
-                room.chat.append(sys_msg)
+                if self.settings.start_countdown_ms > 0:
+                    room.status = "countdown"
+                    room.countdown_ends_at_ms = now_ms() + self.settings.start_countdown_ms
+                    room.last_tick = time.time()
+                    started_countdown = True
+                    countdown_sec = max(1, int(round(self.settings.start_countdown_ms / 1000)))
+                    sys_msg = {
+                        "id": secrets.token_hex(6),
+                        "side": "sys",
+                        "text": f"Đối phương đã vào phòng. Trận đấu bắt đầu sau {countdown_sec} giây!",
+                        "ts": time.strftime("%H:%M"),
+                    }
+                    room.chat.append(sys_msg)
+                else:
+                    room.status = "playing"
+                    room.last_tick = time.time()
+                    started_playing = True
+                    sys_msg = {
+                        "id": secrets.token_hex(6),
+                        "side": "sys",
+                        "text": "Đối phương đã vào phòng. Trận đấu bắt đầu!",
+                        "ts": time.strftime("%H:%M"),
+                    }
+                    room.chat.append(sys_msg)
 
             room.version += 1
             snapshot = room.serialize()
-            if started:
+            if started_countdown:
+                self._schedule_countdown(room)
+                events.append({"type": "room.snapshot", **snapshot})
+            elif started_playing:
                 self._schedule_clock(room)
                 events.append({"type": "room.snapshot", **snapshot})
 
@@ -365,6 +403,10 @@ class RoomService:
                     error_message="Lệnh thuộc ván cờ khác.",
                     events=events,
                 )
+
+            countdown_ev = self._complete_countdown_locked(room)
+            if countdown_ev:
+                events.append(countdown_ev)
 
             timeout_ev = self._tick_clocks_locked(room)
             if timeout_ev:
@@ -562,6 +604,10 @@ class RoomService:
                     events=events,
                 )
 
+            countdown_ev = self._complete_countdown_locked(room)
+            if countdown_ev:
+                events.append(countdown_ev)
+
             timeout_ev = self._tick_clocks_locked(room)
             if timeout_ev:
                 events.append(timeout_ev)
@@ -624,6 +670,10 @@ class RoomService:
                     error_message="Không có quyền trong phòng này.",
                     events=events,
                 )
+
+            countdown_ev = self._complete_countdown_locked(room)
+            if countdown_ev:
+                events.append(countdown_ev)
 
             timeout_ev = self._tick_clocks_locked(room)
             if timeout_ev:
@@ -787,10 +837,16 @@ class RoomService:
                 self._finish_rematch_locked(room, outcome)
                 new_game_payload = None
                 if action == "accept":
-                    room.reset_for_new_game(offer["swapSides"])
-                    self._schedule_clock(room)
+                    room.reset_for_new_game(offer["swapSides"], self.settings.start_countdown_ms)
+                    if room.status == "countdown":
+                        self._schedule_countdown(room)
+                    else:
+                        self._schedule_clock(room)
                     new_game_payload = {
                         "gameId": room.game_id,
+                        "status": room.status,
+                        "countdownEndsAtMs": room.countdown_ends_at_ms,
+                        "countdownRemainingMs": room.countdown_remaining_ms(),
                         "hostSide": room.host_side,
                         "guestSide": room.guest_side,
                         "turn": room.turn,
@@ -863,6 +919,15 @@ class RoomService:
             return
         with room.lock:
             event = self._expire_rematch_locked(room)
+        if event and self.pubsub is not None:
+            await self.pubsub.publish(room_id, event)
+
+    async def complete_countdown(self, room_id: str) -> None:
+        room = self.store.get(room_id)
+        if not room:
+            return
+        with room.lock:
+            event = self._complete_countdown_locked(room)
         if event and self.pubsub is not None:
             await self.pubsub.publish(room_id, event)
 

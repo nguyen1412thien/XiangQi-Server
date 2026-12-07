@@ -40,6 +40,7 @@ def create_app(settings: Optional[Settings] = None) -> web.Application:
         on_clock_timeout=room_service.check_timeout,
         on_rematch_expire=room_service.expire_rematch,
         on_reap_rooms=room_service.reap_expired_rooms,
+        on_countdown_complete=room_service.complete_countdown,
         reaper_interval_sec=cfg.reaper_interval_sec,
     )
     room_service.attach_scheduler(scheduler)

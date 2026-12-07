@@ -53,6 +53,7 @@ class Settings:
     ws_pong_timeout_sec: float = 10.0
 
     # Room TTLs & reaper
+    start_countdown_ms: int = 5_000
     rematch_ttl_ms: int = 30_000
     room_waiting_ttl_sec: float = 1800.0
     room_finished_ttl_sec: float = 1800.0
@@ -85,6 +86,7 @@ class Settings:
             chat_history_limit=_env_int("CHAT_HISTORY_LIMIT", 80, 10),
             ws_heartbeat_sec=float(_env_int("WS_HEARTBEAT_SEC", 20, 5)),
             ws_pong_timeout_sec=float(_env_int("WS_PONG_TIMEOUT_SEC", 10, 2)),
+            start_countdown_ms=_env_int("START_COUNTDOWN_MS", 5_000, 0),
             rematch_ttl_ms=_env_int("REMATCH_TTL_MS", 30_000, 1000),
             room_waiting_ttl_sec=float(_env_int("ROOM_WAITING_TTL_SEC", 1800, 1)),
             room_finished_ttl_sec=float(_env_int("ROOM_FINISHED_TTL_SEC", 1800, 1)),

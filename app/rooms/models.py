@@ -56,6 +56,7 @@ class Room:
     end_reason: Optional[str] = None
     repetition_reason: Optional[str] = None
     draw_offer: Optional[str] = None
+    countdown_ends_at_ms: Optional[int] = None
     game_id: int = 1
     rematch_offer: Optional[Dict[str, Any]] = None
     rematch_result: Optional[Dict[str, Any]] = None
@@ -105,6 +106,11 @@ class Room:
             return self.game_id == 1
         return type(game_id) is int and game_id == self.game_id
 
+    def countdown_remaining_ms(self) -> int:
+        if self.status != "countdown" or self.countdown_ends_at_ms is None:
+            return 0
+        return max(0, self.countdown_ends_at_ms - now_ms())
+
     def next_timeout_delay_sec(self) -> Optional[float]:
         if self.status != "playing":
             return None
@@ -118,7 +124,7 @@ class Room:
             return None
         return min(candidates)
 
-    def reset_for_new_game(self, swap_sides: bool) -> None:
+    def reset_for_new_game(self, swap_sides: bool, start_countdown_ms: int = 0) -> None:
         if swap_sides:
             self.host_side, self.guest_side = self.guest_side, self.host_side
         self.game_id += 1
@@ -138,7 +144,12 @@ class Room:
         self.move_time_left = float(self.move_timeout_sec)
         self.last_tick = time.time()
         self.finished_at = None
-        self.status = "playing"
+        if start_countdown_ms > 0:
+            self.countdown_ends_at_ms = now_ms() + start_countdown_ms
+            self.status = "countdown"
+        else:
+            self.countdown_ends_at_ms = None
+            self.status = "playing"
 
     def serialize(self) -> Dict[str, Any]:
         return {
@@ -178,6 +189,8 @@ class Room:
                 "guestOnline": self.guest_online,
             },
             "version": self.version,
+            "countdownEndsAtMs": self.countdown_ends_at_ms,
+            "countdownRemainingMs": self.countdown_remaining_ms(),
             "serverNowMs": now_ms(),
         }
 
@@ -201,6 +214,8 @@ class Room:
                 "guestOnline": self.guest_online,
             },
             "version": self.version,
+            "countdownEndsAtMs": self.countdown_ends_at_ms,
+            "countdownRemainingMs": self.countdown_remaining_ms(),
             "serverNowMs": now_ms(),
         }
 
